@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -216,6 +218,70 @@ def default_config() -> DelegationConfig:
         homepage=True,
         homepage_subtype='homepage'
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('chunk_size', [1, 17, 4096])
+async def test_shell_output_is_independent_of_tty_chunks(monkeypatch, chunk_size):
+    controller = build_controller(monkeypatch, StubDelegation(default_config()),
+                                  MemoryStateProvider(), FakeDockerClient())
+    stream = AsyncMock()
+    controller._shells['env'] = stream
+    token = '0123456789abcdef' * 2
+    monkeypatch.setattr(docker_module.uuid, 'uuid4', lambda: SimpleNamespace(hex=token))
+    prompt = b'\x1b[0mroot@demo:/# '
+    for script, expected in [('echo short', b'short\r\n'), ('true', b''),
+                             ('echo first\nprintf second', b'first\r\n' + prompt + b'second')]:
+        raw = (prompt + script.encode() + b'\r\n' + f'\x1e{token}S\x1f'.encode()
+               + expected + f'\x1e{token}E\x1f'.encode() + prompt)
+        stream.read_out.side_effect = [
+            SimpleNamespace(data=raw[i:i + chunk_size]) for i in range(0, len(raw), chunk_size)
+        ]
+        assert await controller.execute_shell('env', script) == expected
+        assert b'\x1e' not in stream.write_in.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_shell_eof_before_end_marker():
+    stream = AsyncMock()
+    stream.read_out.return_value = None
+    with pytest.raises(RuntimeError, match='Shell closed'):
+        await DockerEnvironmentController._run_shell_command(stream, 'exit')
+
+
+@pytest.mark.skipif(not os.path.exists('/bin/bash') or os.name != 'posix', reason='requires Bash and a PTY')
+@pytest.mark.asyncio
+async def test_interactive_shell_keeps_state_between_multiline_commands():
+    import pty
+    import select
+
+    class Terminal:
+        async def write_in(self, data):
+            os.write(fd, data)
+
+        async def read_out(self):
+            assert select.select([fd], [], [], 3)[0], 'no response from Bash'
+            return SimpleNamespace(data=os.read(fd, 13))
+
+    pid, fd = pty.fork()
+    if not pid:
+        os.execve('/bin/bash', ['bash', '--norc', '-i'], {'PATH': '/usr/bin:/bin', 'PS1': 'test$ '})
+    try:
+        stream = Terminal()
+        run = DockerEnvironmentController._run_shell_command
+        await stream.write_in(docker_module._SHELL_INIT)
+        assert await run(stream, ':') == b''
+        script = "# comment\ncd /\nvalue='two words'\nprintf first\nprintf second >&2"
+        assert await run(stream, script) == b'firstsecond'
+        assert await run(stream, 'printf "%s:%s" "$PWD" "$value"') == b'/:two words'
+        assert await run(stream, '(exit 23)') == b''
+        assert await run(stream, 'printf "%s" "$?"') == b'23'
+        assert await run(stream, 'printf "%s" "$?"') == b'0'
+        assert await run(stream, """printf '%s' "it's fine" """) == b"it's fine"
+        assert await run(stream, "cat <<'EOF'\n$HOME\nEOF") == b'$HOME\r\n'
+    finally:
+        os.close(fd)
+        os.waitpid(pid, 0)
 
 
 @pytest.mark.asyncio

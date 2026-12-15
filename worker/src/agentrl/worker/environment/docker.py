@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import uuid
 from random import shuffle
 from typing import Union, Tuple, Optional, TYPE_CHECKING, Any, TypedDict, Dict, List, Callable, Awaitable, TypeVar
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
+
+# Printing a delimiter must leave the previous command's exit status intact.
+_SHELL_INIT = b'__agentrl_mark() { command printf "$1"; return "$2"; }\n'
 
 
 class SessionData(TypedDict):
@@ -279,39 +283,37 @@ class DockerEnvironmentController(EnvironmentController):
         self._shells[environment_id] = stream
         await stream._init()
 
-        # consume first prompt
-        async def read_until_prompt():
-            while True:
-                message = await stream.read_out()
-                if message is None:
-                    break
-                if SHELL_PROMPT_RE.search(message.data):
-                    break
-        await asyncio.wait_for(read_until_prompt(), 5)
+        await stream.write_in(_SHELL_INIT)
+        await asyncio.wait_for(self._run_shell_command(stream, ':'), 5)
 
     async def execute_shell(self, environment_id: str, command: str, timeout: int = 30) -> bytes:
         if environment_id not in self._shells:
             await self.create_shell(environment_id)
-        stream = self._shells[environment_id]
+        return await asyncio.wait_for(self._run_shell_command(self._shells[environment_id], command), timeout)
 
-        await stream.write_in(command.encode('utf-8') + b'\n')
+    @staticmethod
+    async def _run_shell_command(stream: Stream, command: str) -> bytes:
+        # The TTY echoes the printable escapes. Only printf emits the actual delimiters.
+        token = uuid.uuid4().hex
+        start = f'\x1e{token}S\x1f'.encode()
+        end = f'\x1e{token}E\x1f'.encode()
+        # Parse the whole script as one argument and execute it in the current shell.
+        line = (f"__agentrl_mark '\\036{token}S\\037' \"$?\"; eval {shlex.quote(command)}; "
+                f"__agentrl_mark '\\036{token}E\\037' \"$?\"\n")
+        await stream.write_in(line.encode())
 
-        async def read_until_prompt():
-            data = bytearray()
-            ignored_first_line = False
-            while True:
-                message = await stream.read_out()
-                if message is None:
-                    break
-                if ignored_first_line:
-                    data.extend(message.data)
-                else:
-                    ignored_first_line = True
-                if SHELL_PROMPT_RE.search(message.data):
-                    break
-            return bytes(data)
-
-        return await asyncio.wait_for(read_until_prompt(), timeout)
+        data = bytearray()
+        while True:
+            message = await stream.read_out()
+            if message is None:
+                raise RuntimeError('Shell closed before command completed')
+            # A delimiter may straddle two reads. Avoid rescanning earlier output.
+            offset = max(0, len(data) - len(end) + 1)
+            data.extend(message.data)
+            stop = data.find(end, offset)
+            if stop >= 0:
+                begin = data.index(start) + len(start)
+                return bytes(data[begin:stop])
 
     async def get_env_variables(self, environment_id: str) -> Dict[str, str]:
         container = await self._load_container(environment_id)
