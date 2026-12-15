@@ -241,6 +241,14 @@ async def test_shell_output_is_independent_of_tty_chunks(monkeypatch, chunk_size
         assert b'\x1e' not in stream.write_in.call_args.args[0]
 
 
+@pytest.mark.asyncio
+async def test_shell_eof_before_end_marker():
+    stream = AsyncMock()
+    stream.read_out.return_value = None
+    with pytest.raises(RuntimeError, match='Shell closed'):
+        await DockerEnvironmentController._run_shell_command(stream, 'exit')
+
+
 @pytest.mark.skipif(not os.path.exists('/bin/bash') or os.name != 'posix', reason='requires Bash and a PTY')
 @pytest.mark.asyncio
 async def test_interactive_shell_keeps_state_between_multiline_commands():
@@ -261,10 +269,16 @@ async def test_interactive_shell_keeps_state_between_multiline_commands():
     try:
         stream = Terminal()
         run = DockerEnvironmentController._run_shell_command
+        await stream.write_in(docker_module._SHELL_INIT)
         assert await run(stream, ':') == b''
         script = "# comment\ncd /\nvalue='two words'\nprintf first\nprintf second >&2"
         assert await run(stream, script) == b'firstsecond'
         assert await run(stream, 'printf "%s:%s" "$PWD" "$value"') == b'/:two words'
+        assert await run(stream, '(exit 23)') == b''
+        assert await run(stream, 'printf "%s" "$?"') == b'23'
+        assert await run(stream, 'printf "%s" "$?"') == b'0'
+        assert await run(stream, """printf '%s' "it's fine" """) == b"it's fine"
+        assert await run(stream, "cat <<'EOF'\n$HOME\nEOF") == b'$HOME\r\n'
     finally:
         os.close(fd)
         os.waitpid(pid, 0)

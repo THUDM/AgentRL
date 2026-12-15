@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
 
+# Printing a delimiter must leave the previous command's exit status intact.
+_SHELL_INIT = b'__agentrl_mark() { command printf "$1"; return "$2"; }\n'
+
 
 class SessionData(TypedDict):
     containers: Dict[str, str]
@@ -280,6 +283,7 @@ class DockerEnvironmentController(EnvironmentController):
         self._shells[environment_id] = stream
         await stream._init()
 
+        await stream.write_in(_SHELL_INIT)
         await asyncio.wait_for(self._run_shell_command(stream, ':'), 5)
 
     async def execute_shell(self, environment_id: str, command: str, timeout: int = 30) -> bytes:
@@ -294,8 +298,8 @@ class DockerEnvironmentController(EnvironmentController):
         start = f'\x1e{token}S\x1f'.encode()
         end = f'\x1e{token}E\x1f'.encode()
         # Parse the whole script as one argument and execute it in the current shell.
-        line = (f"printf '\\036{token}S\\037'; eval {shlex.quote(command)}; "
-                f"printf '\\036{token}E\\037'\n")
+        line = (f"__agentrl_mark '\\036{token}S\\037' \"$?\"; eval {shlex.quote(command)}; "
+                f"__agentrl_mark '\\036{token}E\\037' \"$?\"\n")
         await stream.write_in(line.encode())
 
         data = bytearray()
